@@ -56,6 +56,8 @@ def settings(account_email, order=1):
     host = os.environ.get('IMAP_HOST', '').strip() or DEFAULT_HOSTS.get(domain)
     if not host:
         raise RuntimeError('无法从邮箱域名推断 IMAP 服务器，请设置 Secrets.IMAP_HOST')
+    if host.endswith('gmail.com'):
+        password = password.replace(' ', '')
     port = int(os.environ.get('IMAP_PORT', '').strip() or 993)
     return user, password, host, port
 
