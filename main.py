@@ -4,6 +4,7 @@ import re
 import subprocess
 import sys
 import time
+from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -479,6 +480,7 @@ def submit_login(session, url, data):
 
 def login_error_message(result, email, password):
     message = str(result.get('msg') or result.get('result') or '无错误说明')
+    message = unescape(re.sub(r'<[^>]+>', ' ', message))
     for value in (email, password):
         if value:
             message = message.replace(value, '[已隐藏]')
@@ -520,6 +522,13 @@ def login_with_credentials(url, email, password):
             data.update(solve_captcha(html))
             result = submit_login(session, url, data)
         if not response_ok(result):
+            if result.get('phase') == 'email_code':
+                raise LoginError(
+                    '站点要求邮箱验证码（已发送到账号邮箱），当前未配置自动读取；'
+                    '请改用有效 Cookie，或为该账号配置邮箱 IMAP 授权码'
+                )
+            if result.get('phase') == 'totp':
+                raise LoginError('站点要求两步验证码，无法自动登录；请改用有效 Cookie')
             raise LoginError(login_error_message(result, email, password))
         return session
     except BaseException:

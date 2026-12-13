@@ -305,6 +305,29 @@ class CredentialRenewalTests(unittest.TestCase):
         self.assertIn('验证码', content)
         session.close.assert_called_once()
 
+    def test_email_code_phase_reports_actionable_error(self):
+        session = make_session()
+        session.get.return_value = make_response(text='<form></form>')
+        session.post.return_value = make_response({
+            'phase': 'email_code',
+            'msg': '为保护账号安全，本次登录需要邮箱验证。',
+        })
+        with patch.object(main, 'create_cookie_session', return_value=session), \
+                patch('builtins.print'):
+            success, content, _, renewed = main.sign_with_credentials(
+                'https://example.com', 'a@example.com', 'p1',
+            )
+        self.assertFalse(success)
+        self.assertIsNone(renewed)
+        self.assertIn('邮箱验证码', content)
+        self.assertIn('Cookie', content)
+
+    def test_login_error_message_strips_html(self):
+        message = main.login_error_message(
+            {'msg': '邮箱不存在<br><span class="tip">请检查</span>'}, '', '',
+        )
+        self.assertEqual(message, '邮箱不存在 请检查')
+
     def test_phase_authenticated_counts_as_login_success(self):
         self.assertTrue(main.response_ok({'phase': 'authenticated', 'msg': '登录成功'}))
         self.assertTrue(main.response_ok({'ret': 1, 'msg': '登录成功'}))
