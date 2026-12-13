@@ -33,7 +33,9 @@ jobs:
             'opencv-python-headless==5.1.0.95'
           python -m pip check
       - name: Prefetch models
-        run: gt-pull download word nine
+        run: |
+          gt-pull download word
+          gt-pull download nine
       - name: Probe live captcha
         env:
           PYTHONUNBUFFERED: '1'
