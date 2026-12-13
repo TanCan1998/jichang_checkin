@@ -27,7 +27,7 @@ async def main():
         kind = data.get('captcha_type')
         counts[kind] += 1
         print(f'load {index}: type={kind}', flush=True)
-        if kind not in ('word', 'nine'):
+        if kind not in ('word',):
             continue
         attempts[kind] += 1
         try:
