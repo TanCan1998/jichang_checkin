@@ -1,5 +1,7 @@
 import os
+import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -7,59 +9,359 @@ import requests
 import main
 
 
-class CheckinTests(unittest.TestCase):
+def make_response(json_data=None, text='', status_code=200, url='https://example.com/user/checkin'):
+    response = MagicMock()
+    response.status_code = status_code
+    response.url = url
+    response.text = text
+    if json_data is None:
+        response.json.side_effect = ValueError('no json')
+    else:
+        response.json.return_value = json_data
+    return response
+
+
+def make_session():
+    session = MagicMock()
+    session.__enter__.return_value = session
+    return session
+
+
+def empty_stats():
+    return main.extract_checkin_stats({}, '')
+
+
+class ConfigTests(unittest.TestCase):
     def test_cookie_config_and_trailing_slash(self):
         with patch.dict(os.environ, {'URL': 'https://example.com/', 'COOKIE': 'sid=one\nsid=two'}, clear=True):
-            self.assertEqual(main.load_config(), ('https://example.com', ['sid=one', 'sid=two']))
+            self.assertEqual(main.load_config(), ('https://example.com', [
+                {'cookie': 'sid=one', 'email': None, 'password': None},
+                {'cookie': 'sid=two', 'email': None, 'password': None},
+            ]))
+
+    def test_credentials_config_allows_trailing_newline(self):
+        env = {'URL': 'https://example.com', 'EMAIL': 'a@example.com\nb@example.com\n', 'PASSWORD': 'p1\np2'}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(main.load_config(), ('https://example.com', [
+                {'cookie': None, 'email': 'a@example.com', 'password': 'p1'},
+                {'cookie': None, 'email': 'b@example.com', 'password': 'p2'},
+            ]))
+
+    def test_cookie_and_credentials_are_paired_by_order(self):
+        env = {
+            'URL': 'https://example.com',
+            'COOKIE': 'uid=1; key=a',
+            'EMAIL': 'a@example.com',
+            'PASSWORD': 'p1',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(main.load_config()[1], [
+                {'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1'},
+            ])
 
     def test_invalid_config_fails_before_network(self):
-        for env in (
+        invalid = (
             {},
             {'URL': 'invalid', 'COOKIE': 'sid=test'},
             {'URL': 'https://example.com'},
             {'URL': 'https://example.com', 'COOKIE': 'sid=one\n\nsid=two'},
             {'URL': 'https://example.com', 'COOKIE': 'invalid'},
-        ):
+            {'URL': 'https://example.com', 'EMAIL': 'a@example.com'},
+            {'URL': 'https://example.com', 'EMAIL': 'a@example.com\nb@example.com', 'PASSWORD': 'p1'},
+            {'URL': 'https://example.com', 'EMAIL': 'not-an-email', 'PASSWORD': 'p1'},
+            {
+                'URL': 'https://example.com',
+                'COOKIE': 'uid=1',
+                'EMAIL': 'a@example.com\nb@example.com',
+                'PASSWORD': 'p1\np2',
+            },
+        )
+        for env in invalid:
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
                 self.assertEqual(main.main(), 1)
 
-    def test_all_cookies_attempted_and_failure_propagated(self):
-        with patch.object(main, 'load_config', return_value=('https://example.com', ['sid=one', 'sid=two'])), \
-                patch.object(main, 'sign_with_cookie', side_effect=[
-                    (False, main.extract_checkin_stats({}, '')),
-                    (True, main.extract_checkin_stats({}, '')),
-                ]) as sign, patch.object(main, 'report_summary', return_value=1):
-            self.assertEqual(main.main(), 1)
-            self.assertEqual(sign.call_count, 2)
 
+class CookieCheckinTests(unittest.TestCase):
     def test_cookie_checkin_results(self):
-        for result, expected in (
-            ({'ret': 1}, True),
-            ({'ret': 0, 'msg': '您今天已经签到过了'}, True),
-            ({'ret': 0, 'msg': '未登录'}, False),
+        for result, expected, expired in (
+            ({'ret': 1}, True, False),
+            ({'ret': 0, 'msg': '您今天已经签到过了'}, True, False),
+            ({'ret': 0, 'msg': '未登录'}, False, True),
         ):
             with self.subTest(result=result):
-                session = MagicMock()
-                session.__enter__.return_value = session
-                session.post.return_value.json.return_value = result
-                with patch.object(main, 'create_cookie_session', return_value=session), patch.object(main, 'notify'):
-                    self.assertEqual(main.sign_with_cookie(1, 'https://example.com', 'sid=test')[0], expected)
-                    self.assertEqual(session.headers.update.call_args.args[0]['Cookie'], 'sid=test')
-                    self.assertEqual(session.post.call_args.args[0], 'https://example.com/user/checkin')
+                session = make_session()
+                session.post.return_value = make_response(result)
+                with patch.object(main, 'create_cookie_session', return_value=session), \
+                        patch.object(main, 'notify'):
+                    success, content, _, is_expired = main.sign_with_cookie('https://example.com', 'sid=test', 1)
+                self.assertEqual(success, expected)
+                self.assertEqual(is_expired, expired)
+                if expired:
+                    self.assertIn('登录状态已失效', content)
+                self.assertEqual(session.headers.update.call_args.args[0]['Cookie'], 'sid=test')
+                self.assertEqual(session.post.call_args.args[0], 'https://example.com/user/checkin')
 
-    def test_already_checked_in_is_identified_in_run_summary(self):
-        session = MagicMock()
-        session.__enter__.return_value = session
-        session.post.return_value.json.return_value = {
-            'ret': 0,
-            'msg': '您今天已经签到过了',
-        }
+    def test_login_redirect_marks_cookie_expired(self):
+        session = make_session()
+        session.post.return_value = make_response(
+            {'ret': 0, 'msg': '登录'}, url='https://example.com/auth/login',
+        )
+        with patch.object(main, 'create_cookie_session', return_value=session):
+            success, content, _, expired = main.sign_with_cookie('https://example.com', 'sid=test', 1)
+        self.assertFalse(success)
+        self.assertTrue(expired)
+        self.assertIn('失效', content)
+
+    def test_unexpected_html_response_marks_cookie_expired(self):
+        session = make_session()
+        session.post.return_value = make_response(None, text='<html>login</html>')
+        with patch.object(main, 'create_cookie_session', return_value=session):
+            success, _, _, expired = main.sign_with_cookie(1, 'https://example.com', 'sid=test')
+        self.assertFalse(success)
+        self.assertTrue(expired)
+
+    def test_cookie_request_timeout_fails_without_renewal(self):
+        session = make_session()
+        session.post.side_effect = requests.Timeout()
         with patch.object(main, 'create_cookie_session', return_value=session), \
                 patch.object(main, 'notify'):
-            success, stats = main.sign_with_cookie(1, 'https://example.com', 'sid=test')
-        self.assertTrue(success)
-        self.assertEqual(stats['status'], '今日已签到')
+            success, _, _, expired = main.sign_with_cookie('https://example.com', 'sid=test', 1)
+        self.assertFalse(success)
+        self.assertFalse(expired)
 
+    def test_already_checked_in_is_identified_in_run_summary(self):
+        session = make_session()
+        session.post.return_value = make_response({'ret': 0, 'msg': '您今天已经签到过了'})
+        with patch.object(main, 'create_cookie_session', return_value=session), \
+                patch.object(main, 'notify'):
+            success, content, stats, _ = main.sign_with_cookie('https://example.com', 'sid=test', 1)
+        self.assertTrue(success)
+        self.assertEqual(content, '今日已签到')
+        self.assertEqual(stats['reward'], None)
+
+
+class CredentialRenewalTests(unittest.TestCase):
+    def test_expired_cookie_is_renewed_with_credentials(self):
+        stats = empty_stats()
+        with patch.object(main, 'sign_with_cookie', return_value=(False, '登录状态已失效', stats, True)), \
+                patch.object(main, 'sign_with_credentials', return_value=(True, 'Cookie 已自动续期，签到成功', stats, 'uid=2; key=b')) as renew, \
+                patch.object(main, 'notify'):
+            success, _, renewed = main.sign(1, 'https://example.com', {
+                'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1',
+            })
+        self.assertTrue(success)
+        self.assertEqual(renewed, 'uid=2; key=b')
+        renew.assert_called_once_with('https://example.com', 'a@example.com', 'p1', 1)
+
+    def test_valid_cookie_skips_credentials(self):
+        with patch.object(main, 'sign_with_cookie', return_value=(True, '签到成功', empty_stats(), False)), \
+                patch.object(main, 'sign_with_credentials') as renew, \
+                patch.object(main, 'notify'):
+            success, _, renewed = main.sign(1, 'https://example.com', {
+                'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1',
+            })
+        self.assertTrue(success)
+        self.assertIsNone(renewed)
+        renew.assert_not_called()
+
+    def test_expired_cookie_without_credentials_reports_missing_config(self):
+        with patch.object(main, 'sign_with_cookie', return_value=(False, '登录状态已失效', empty_stats(), True)), \
+                patch.object(main, 'sign_with_credentials') as renew, \
+                patch.object(main, 'notify'):
+            success, stats, renewed = main.sign(1, 'https://example.com', {
+                'cookie': 'uid=1; key=a', 'email': None, 'password': None,
+            })
+        self.assertFalse(success)
+        self.assertIsNone(renewed)
+        self.assertIn('无法自动续期', stats['status'])
+        renew.assert_not_called()
+
+    def test_missing_cookie_goes_straight_to_credentials(self):
+        with patch.object(main, 'sign_with_cookie') as cookie_sign, \
+                patch.object(main, 'sign_with_credentials', return_value=(True, 'Cookie 已自动续期，签到成功', empty_stats(), 'uid=2; key=b')), \
+                patch.object(main, 'notify'):
+            success, _, renewed = main.sign(1, 'https://example.com', {
+                'cookie': None, 'email': 'a@example.com', 'password': 'p1',
+            })
+        self.assertTrue(success)
+        self.assertEqual(renewed, 'uid=2; key=b')
+        cookie_sign.assert_not_called()
+
+    def test_login_submits_hidden_fields_and_panel_extras(self):
+        session = make_session()
+        session.get.return_value = make_response(text='''
+            <input type="hidden" name="remember_me" value="0">
+            <meta name="csrf-token" content="token-123">
+            <script>function buildLoginRequest() {}</script>
+        ''')
+        session.post.return_value = make_response({'ret': 1, 'msg': '登录成功'})
+        with patch.object(main, 'create_cookie_session', return_value=session):
+            self.assertIs(main.login_with_credentials('https://example.com', 'a@example.com', 'p1'), session)
+        submitted = session.post.call_args.kwargs['data']
+        self.assertEqual(submitted['email'], 'a@example.com')
+        self.assertEqual(submitted['passwd'], 'p1')
+        self.assertEqual(submitted['remember_me'], 'week')
+        self.assertEqual(submitted['phase'], 'password')
+        self.assertEqual(submitted['host'], 'example.com')
+        self.assertIn('pageLoadedAt', submitted)
+        self.assertEqual(session.headers.update.call_args.args[0]['origin'], 'https://example.com')
+        session.close.assert_not_called()
+
+    def test_login_failure_hides_credentials(self):
+        session = make_session()
+        session.get.return_value = make_response(text='<form></form>')
+        session.post.return_value = make_response(
+            {'ret': 0, 'msg': '邮箱 a@example.com 或密码 p1 错误'},
+        )
+        with patch.object(main, 'create_cookie_session', return_value=session), \
+                patch('builtins.print') as printed:
+            success, content, _, renewed = main.sign_with_credentials(
+                'https://example.com', 'a@example.com', 'p1',
+            )
+        self.assertFalse(success)
+        self.assertIsNone(renewed)
+        self.assertNotIn('a@example.com', content)
+        self.assertNotIn('p1', content)
+        self.assertIn('[已隐藏]', content)
+        session.close.assert_called_once()
+        self.assertTrue(all('a@example.com' not in str(call) for call in printed.call_args_list))
+
+    def test_captcha_is_solved_when_panel_requires_it(self):
+        session = make_session()
+        session.get.return_value = make_response(text='<script>captchaId = "0123456789abcdef0123456789abcdef"</script>')
+        session.post.side_effect = [
+            make_response({'ret': 0, 'msg': '验证码校验失败'}),
+            make_response({'ret': 1, 'msg': '登录成功'}),
+        ]
+        solver = MagicMock()
+        solver.return_value.solve.return_value = {
+            'lot_number': 'lot', 'captcha_output': 'out',
+            'pass_token': 'pass', 'gen_time': '1',
+        }
+        fake_module = types.SimpleNamespace(Geeked=solver)
+        with patch.object(main, 'create_cookie_session', return_value=session), \
+                patch.dict(sys.modules, {'geeked': fake_module}):
+            self.assertIs(main.login_with_credentials('https://example.com', 'a@example.com', 'p1'), session)
+        retried = session.post.call_args.kwargs['data']
+        self.assertEqual(retried['captcha_result[pass_token]'], 'pass')
+        self.assertEqual(session.post.call_count, 2)
+
+    def test_missing_captcha_solver_is_reported(self):
+        session = make_session()
+        session.get.return_value = make_response(text='<form></form>')
+        session.post.return_value = make_response({'ret': 0, 'msg': '请完成人机验证'})
+        with patch.object(main, 'create_cookie_session', return_value=session), \
+                patch.dict(sys.modules, {'geeked': None}), patch('builtins.print'):
+            success, content, _, renewed = main.sign_with_credentials(
+                'https://example.com', 'a@example.com', 'p1',
+            )
+        self.assertFalse(success)
+        self.assertIsNone(renewed)
+        self.assertIn('验证码', content)
+        session.close.assert_called_once()
+
+    def test_renewed_cookie_is_returned_after_successful_checkin(self):
+        session = make_session()
+        session.cookies.get_dict.return_value = {'uid': '7', 'key': 'k', 'email': 'a@example.com'}
+        session.post.return_value = make_response({'ret': 1, 'msg': '获得了 128MB 流量'})
+        session.get.return_value = make_response(text='<span>剩余流量 1 GB</span>')
+        with patch.object(main, 'login_with_credentials', return_value=session), \
+                patch.object(main, 'notify'):
+            success, content, stats, renewed = main.sign_with_credentials(
+                'https://example.com', 'a@example.com', 'p1',
+            )
+        self.assertTrue(success)
+        self.assertEqual(renewed, 'uid=7; key=k; email=a@example.com')
+        self.assertIn('已自动续期', content)
+        self.assertEqual(stats['reward'], 128 * 1024 ** 2)
+        session.close.assert_called_once()
+
+    def test_cookie_header_falls_back_to_cookie_objects(self):
+        session = make_session()
+        del session.cookies.get_dict
+        cookie = MagicMock()
+        cookie.name = 'uid'
+        cookie.value = '9'
+        session.cookies.__iter__.return_value = iter([cookie])
+        self.assertEqual(main.session_cookie_header(session), 'uid=9')
+
+
+class WritebackTests(unittest.TestCase):
+    def accounts(self):
+        return [
+            {'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1'},
+            {'cookie': 'uid=2; key=b', 'email': 'b@example.com', 'password': 'p2'},
+        ]
+
+    def test_merged_secret_keeps_account_order(self):
+        merged = main.merged_cookie_secret(self.accounts(), {2: 'uid=9; key=z'})
+        self.assertEqual(merged, 'uid=1; key=a\nuid=9; key=z')
+
+    def test_merged_secret_requires_every_account(self):
+        accounts = self.accounts() + [{'cookie': None, 'email': 'c@example.com', 'password': 'p3'}]
+        self.assertIsNone(main.merged_cookie_secret(accounts, {1: 'uid=9; key=z'}))
+
+    def test_writeback_uses_gh_cli_with_pat(self):
+        completed = MagicMock(returncode=0, stdout='', stderr='')
+        env = {'GH_PAT': 'pat-token', 'GITHUB_REPOSITORY': 'TanCan1998/jichang_checkin'}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(main.subprocess, 'run', return_value=completed) as run:
+            self.assertTrue(main.persist_renewed_cookies(self.accounts(), {2: 'uid=9; key=z'}))
+        command = run.call_args.args[0]
+        self.assertEqual(command[:4], ['gh', 'secret', 'set', 'COOKIE'])
+        self.assertIn('TanCan1998/jichang_checkin', command)
+        self.assertEqual(run.call_args.kwargs['input'], 'uid=1; key=a\nuid=9; key=z')
+        self.assertEqual(run.call_args.kwargs['env']['GH_TOKEN'], 'pat-token')
+
+    def test_writeback_skipped_without_pat(self):
+        with patch.dict(os.environ, {}, clear=True), \
+                patch.object(main.subprocess, 'run') as run:
+            self.assertFalse(main.persist_renewed_cookies(self.accounts(), {2: 'uid=9; key=z'}))
+        run.assert_not_called()
+
+    def test_writeback_failure_is_not_fatal(self):
+        completed = MagicMock(returncode=1, stdout='', stderr='HTTP 403: Resource not accessible')
+        env = {'GH_PAT': 'pat-token', 'GITHUB_REPOSITORY': 'TanCan1998/jichang_checkin'}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(main.subprocess, 'run', return_value=completed):
+            self.assertFalse(main.persist_renewed_cookies(self.accounts(), {2: 'uid=9; key=z'}))
+
+    def test_writeback_skipped_when_nothing_renewed(self):
+        env = {'GH_PAT': 'pat-token', 'GITHUB_REPOSITORY': 'TanCan1998/jichang_checkin'}
+        with patch.dict(os.environ, env, clear=True), \
+                patch.object(main.subprocess, 'run') as run:
+            self.assertFalse(main.persist_renewed_cookies(self.accounts(), {}))
+        run.assert_not_called()
+
+
+class FlowTests(unittest.TestCase):
+    def test_all_accounts_attempted_and_failure_propagated(self):
+        accounts = [
+            {'cookie': 'sid=one', 'email': None, 'password': None},
+            {'cookie': 'sid=two', 'email': None, 'password': None},
+        ]
+        with patch.object(main, 'load_config', return_value=('https://example.com', accounts)), \
+                patch.object(main, 'sign', side_effect=[
+                    (False, empty_stats(), None),
+                    (True, empty_stats(), None),
+                ]) as sign, patch.object(main, 'report_summary', return_value=1), \
+                patch.object(main, 'persist_renewed_cookies') as persist:
+            self.assertEqual(main.main(), 1)
+        self.assertEqual(sign.call_count, 2)
+        persist.assert_called_once_with(accounts, {})
+
+    def test_renewed_cookies_are_persisted(self):
+        accounts = [{'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1'}]
+        stats = empty_stats()
+        with patch.object(main, 'load_config', return_value=('https://example.com', accounts)), \
+                patch.object(main, 'sign', return_value=(True, stats, 'uid=2; key=b')), \
+                patch.object(main, 'report_summary', return_value=1), \
+                patch.object(main, 'persist_renewed_cookies') as persist:
+            self.assertEqual(main.main(), 0)
+        persist.assert_called_once_with(accounts, {1: 'uid=2; key=b'})
+
+
+class SummaryTests(unittest.TestCase):
     def test_checkin_summary_extracts_reward_days_and_remaining_traffic(self):
         result = {
             'ret': 1,
@@ -137,12 +439,8 @@ class CheckinTests(unittest.TestCase):
         self.assertEqual(stats['reward'], 128 * 1024 ** 2)
 
     def test_sign_with_cookie_combines_checkin_and_profile_data(self):
-        session = MagicMock()
-        session.__enter__.return_value = session
-        session.post.return_value.json.return_value = {
-            'ret': 1,
-            'msg': '获得了 128MB 流量',
-        }
+        session = make_session()
+        session.post.return_value = make_response({'ret': 1, 'msg': '获得了 128MB 流量'})
         profile_response = MagicMock()
         profile_response.text = '<input id="universal-sub-link" value="https://example.com/sub/token">'
         subscription_response = MagicMock()
@@ -154,7 +452,7 @@ class CheckinTests(unittest.TestCase):
         session.get.side_effect = [profile_response, subscription_response]
         with patch.object(main, 'create_cookie_session', return_value=session), \
                 patch.object(main, 'notify'):
-            success, stats = main.sign_with_cookie(1, 'https://example.com', 'sid=test')
+            success, _, stats, _ = main.sign_with_cookie('https://example.com', 'sid=test', 1)
         self.assertTrue(success)
         self.assertEqual(stats['reward'], 128 * 1024 ** 2)
         self.assertEqual(stats['remaining'], 5 * 1024 ** 3)
@@ -176,31 +474,28 @@ class CheckinTests(unittest.TestCase):
             'quota': 10 * 1024 ** 3,
             'status': '今日已签到',
         }
-        with tempfile.NamedTemporaryFile(mode='r+', encoding='utf-8') as summary_file, \
-                patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': summary_file.name}):
-            self.assertEqual(main.report_summary([(True, stats)]), 1)
-            summary_file.seek(0)
-            content = summary_file.read()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            summary_path = os.path.join(temp_dir, 'summary.md')
+            with patch.dict(os.environ, {'GITHUB_STEP_SUMMARY': summary_path}):
+                self.assertEqual(main.report_summary([(True, stats)]), 1)
+            with open(summary_path, encoding='utf-8') as summary_file:
+                content = summary_file.read()
         self.assertIn('1/1', content)
         self.assertIn('12 天', content)
         self.assertIn('今日已签到', content)
         self.assertIn('1 MB', content)
         self.assertIn('2 GB / 10 GB', content)
 
-    def test_cookie_request_timeout_fails(self):
-        session = MagicMock()
-        session.__enter__.return_value = session
-        session.post.side_effect = requests.Timeout()
-        with patch.object(main, 'create_cookie_session', return_value=session), patch.object(main, 'notify'):
-            self.assertFalse(main.sign_with_cookie(1, 'https://example.com', 'sid=test')[0])
 
+class NotificationTests(unittest.TestCase):
     def test_no_push_when_key_missing(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(main.requests, 'post') as post:
             main.notify('测试')
-            post.assert_not_called()
+        post.assert_not_called()
 
     def test_notification_failure_does_not_raise(self):
-        with patch.dict(os.environ, {'SCKEY': 'test'}), patch.object(main.requests, 'post', side_effect=requests.Timeout()):
+        with patch.dict(os.environ, {'SCKEY': 'test'}), \
+                patch.object(main.requests, 'post', side_effect=requests.Timeout()):
             main.notify('测试')
 
 

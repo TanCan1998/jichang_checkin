@@ -2,7 +2,7 @@
 
 [![Scheduled check-in](https://github.com/TanCan1998/jichang_checkin/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/TanCan1998/jichang_checkin/actions/workflows/main.yml)
 
-通过 GitHub Actions 定时为兼容 SSPANEL 的站点签到。请先确认目标站点允许自动签到，并妥善保管 Cookie。
+通过 GitHub Actions 定时为兼容 SSPANEL 的站点签到，并在 Cookie 失效时用账号密码自动续期。请先确认目标站点允许自动签到，并妥善保管 Cookie 与账号凭据。
 
 ## 配置
 
@@ -11,10 +11,31 @@
 | 名称 | 必需 | 说明 |
 | --- | --- | --- |
 | `URL` | 是 | 站点地址，例如 `https://example.com`。填写站点根地址，不要在末尾加 `/`。 |
-| `COOKIE` | 是 | 已登录账号的完整请求头 Cookie，每个账号一行。Cookie 过期后需要更新。 |
+| `COOKIE` | 二选一 | 已登录账号的完整请求头 Cookie，每个账号一行。续期成功后会被自动覆盖为最新 Cookie。 |
+| `EMAIL` | 二选一 | 账号邮箱，每个账号一行。用于 Cookie 失效后自动登录续期。 |
+| `PASSWORD` | 二选一 | 账号密码，每个账号一行，顺序与 `EMAIL` 一致。 |
+| `GH_PAT` | 否 | 用于把续期后的 Cookie 写回 `COOKIE` 的 Fine-grained PAT，需要本仓库的 **Secrets: Read and write** 权限。未配置时续期只在本次运行生效。 |
 | `SCKEY` | 否 | Server 酱 SendKey。未设置时不发送通知。 |
 
-在浏览器中登录站点后，可从开发者工具的 Network 请求头中复制 Cookie。不要把 Cookie 写入代码、提交记录或公开日志。工作流只读取 `URL`、`COOKIE` 和可选的 `SCKEY`。
+`COOKIE` 与 `EMAIL` / `PASSWORD` 至少填写一组：只填 Cookie 时可以签到，但 Cookie 过期后需要手动更新；同时填写时账号数量必须一致且顺序相同，程序会按行号把 Cookie 与账号配对。
+
+在浏览器中登录站点后，可从开发者工具的 Network 请求头中复制 Cookie。不要把 Cookie、邮箱或密码写入代码、提交记录或公开日志。工作流只读取上述 secrets。
+
+### 自动续期的工作原理
+
+1. 先用 `COOKIE` 中的 Cookie 请求 `/user/checkin`。
+2. 站点返回 401/403、跳转到 `/auth/login`、返回非 JSON 页面，或提示“未登录 / 请先登录 / 登录已过期”时，判定 Cookie 已失效。
+3. 用配对的 `EMAIL` / `PASSWORD` 走站点登录流程（`/auth/login`），拿到新 Cookie 后用同一个会话直接签到。
+4. 若配置了 `GH_PAT`，用 `gh secret set COOKIE` 把新 Cookie 写回 Secret，下一次运行就能直接用上新 Cookie；写回失败只记录提示，不影响本次签到结果。
+
+站点登录流程若启用了人机验证码（GeeTest），需要运行环境自带求解依赖；缺失时程序会明确提示改用有效 Cookie，不会静默失败。
+
+### 创建 `GH_PAT`
+
+1. 打开 GitHub **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**。
+2. **Repository access** 选择 *Only select repositories*，勾选本仓库。
+3. **Permissions → Repository permissions → Secrets** 设为 *Read and write*（`Metadata` 会自动带上 *Read*）。
+4. 生成后把令牌填进本仓库的 `GH_PAT` secret。令牌过期或权限不足时，日志会出现 `Secrets.COOKIE 写回失败`，Cookie 续期仍只在当次运行有效。
 
 ## 运行
 
@@ -24,7 +45,7 @@
 
 工作流每天北京时间 **00:10** 自动运行（GitHub 调度可能延迟）。定时和手动运行会先执行测试，再进行签到；对 `main.py`、依赖、测试或工作流文件的推送只运行测试，不会签到。
 
-程序按 Cookie 逐个签到。接口报告“今日已签到”视为成功；Cookie 过期、网络或签到失败会使工作流失败。`SCKEY` 推送失败只记录错误，不会改变签到结果。
+程序按账号逐个签到。接口报告“今日已签到”视为成功；Cookie 过期且无法续期、网络或签到失败会使工作流失败。`SCKEY` 推送失败和 `COOKIE` 写回失败只记录错误，不会改变签到结果。
 
 ## 本地测试
 
@@ -32,6 +53,8 @@
 python -m pip install -r requirements.txt
 python -m unittest discover -s tests -v
 ```
+
+本地运行时可以在环境变量里提供 `URL`、`COOKIE`、`EMAIL`、`PASSWORD` 直接验证；没有 `GH_PAT` 或 `GITHUB_REPOSITORY` 时只跳过 Secret 写回，不会报错。
 
 依赖及 GitHub Actions 运行环境由 `requirements.txt` 和 `.github/workflows/main.yml` 管理。
 
