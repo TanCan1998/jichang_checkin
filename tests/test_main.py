@@ -59,6 +59,29 @@ class ConfigTests(unittest.TestCase):
                 {'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1'},
             ])
 
+    def test_partial_cookie_config_pairs_missing_lines_with_credentials(self):
+        env = {
+            'URL': 'https://example.com',
+            'COOKIE': 'uid=1; key=a',
+            'EMAIL': 'a@example.com\nb@example.com',
+            'PASSWORD': 'p1\np2',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(main.load_config()[1], [
+                {'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1'},
+                {'cookie': None, 'email': 'b@example.com', 'password': 'p2'},
+            ])
+
+    def test_cookie_placeholder_line_is_treated_as_missing(self):
+        env = {
+            'URL': 'https://example.com',
+            'COOKIE': 'uid=1; key=a\n',
+            'EMAIL': 'a@example.com\nb@example.com',
+            'PASSWORD': 'p1\np2',
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertIsNone(main.load_config()[1][1]['cookie'])
+
     def test_invalid_config_fails_before_network(self):
         invalid = (
             {},
@@ -71,7 +94,7 @@ class ConfigTests(unittest.TestCase):
             {'URL': 'https://example.com', 'EMAIL': 'a@example.com\n\nb@example.com', 'PASSWORD': 'p1\np2'},
             {
                 'URL': 'https://example.com',
-                'COOKIE': 'uid=1',
+                'COOKIE': 'uid=1\nuid=2\nuid=3',
                 'EMAIL': 'a@example.com\nb@example.com',
                 'PASSWORD': 'p1\np2',
             },
@@ -200,7 +223,7 @@ class CredentialRenewalTests(unittest.TestCase):
         submitted = session.post.call_args.kwargs['data']
         self.assertEqual(submitted['email'], 'a@example.com')
         self.assertEqual(submitted['passwd'], 'p1')
-        self.assertEqual(submitted['remember_me'], 'week')
+        self.assertEqual(submitted['remember_me'], 'on')
         self.assertEqual(submitted['phase'], 'password')
         self.assertEqual(submitted['host'], 'example.com')
         self.assertIn('pageLoadedAt', submitted)
@@ -226,21 +249,41 @@ class CredentialRenewalTests(unittest.TestCase):
         session.close.assert_called_once()
         self.assertTrue(all('a@example.com' not in str(call) for call in printed.call_args_list))
 
-    def test_captcha_is_solved_when_panel_requires_it(self):
+    def test_captcha_is_solved_before_login_when_page_configures_geetest(self):
         session = make_session()
-        session.get.return_value = make_response(text='<script>captchaId = "0123456789abcdef0123456789abcdef"</script>')
-        session.post.side_effect = [
-            make_response({'ret': 0, 'msg': '验证码校验失败'}),
-            make_response({'ret': 1, 'msg': '登录成功'}),
-        ]
-        solver = MagicMock()
-        solver.return_value.solve.return_value = {
-            'lot_number': 'lot', 'captcha_output': 'out',
-            'pass_token': 'pass', 'gen_time': '1',
+        session.get.return_value = make_response(
+            text='<script>initGeetest4({captchaId: "0123456789abcdef0123456789abcdef"})</script>'
+        )
+        session.post.return_value = make_response({'phase': 'authenticated', 'msg': '登录成功'})
+        solved = {
+            'captcha_result[lot_number]': 'lot',
+            'captcha_result[captcha_output]': 'out',
+            'captcha_result[pass_token]': 'pass',
+            'captcha_result[gen_time]': '1',
         }
-        fake_module = types.SimpleNamespace(Geeked=solver)
         with patch.object(main, 'create_cookie_session', return_value=session), \
-                patch.dict(sys.modules, {'geeked': fake_module}):
+                patch.object(main, 'solve_captcha', return_value=solved) as solver:
+            self.assertIs(main.login_with_credentials('https://example.com', 'a@example.com', 'p1'), session)
+        submitted = session.post.call_args.kwargs['data']
+        self.assertEqual(submitted['captcha_result[pass_token]'], 'pass')
+        self.assertEqual(session.post.call_count, 1)
+        solver.assert_called_once()
+
+    def test_captcha_is_solved_after_server_asks_for_it(self):
+        session = make_session()
+        session.get.return_value = make_response(text='<form></form>')
+        session.post.side_effect = [
+            make_response({'phase': 'password', 'result': 'captcha_failed', 'msg': '请完成人机验证'}),
+            make_response({'phase': 'authenticated', 'msg': '登录成功'}),
+        ]
+        solved = {
+            'captcha_result[lot_number]': 'lot',
+            'captcha_result[captcha_output]': 'out',
+            'captcha_result[pass_token]': 'pass',
+            'captcha_result[gen_time]': '1',
+        }
+        with patch.object(main, 'create_cookie_session', return_value=session), \
+                patch.object(main, 'solve_captcha', return_value=solved):
             self.assertIs(main.login_with_credentials('https://example.com', 'a@example.com', 'p1'), session)
         retried = session.post.call_args.kwargs['data']
         self.assertEqual(retried['captcha_result[pass_token]'], 'pass')
@@ -248,10 +291,12 @@ class CredentialRenewalTests(unittest.TestCase):
 
     def test_missing_captcha_solver_is_reported(self):
         session = make_session()
-        session.get.return_value = make_response(text='<form></form>')
-        session.post.return_value = make_response({'ret': 0, 'msg': '请完成人机验证'})
+        session.get.return_value = make_response(
+            text='<script>captchaId = "0123456789abcdef0123456789abcdef"</script>'
+        )
         with patch.object(main, 'create_cookie_session', return_value=session), \
-                patch.dict(sys.modules, {'geeked': None}), patch('builtins.print'):
+                patch.object(main, 'solve_captcha', side_effect=main.LoginError('验证码依赖缺失')), \
+                patch('builtins.print'):
             success, content, _, renewed = main.sign_with_credentials(
                 'https://example.com', 'a@example.com', 'p1',
             )
@@ -259,6 +304,11 @@ class CredentialRenewalTests(unittest.TestCase):
         self.assertIsNone(renewed)
         self.assertIn('验证码', content)
         session.close.assert_called_once()
+
+    def test_phase_authenticated_counts_as_login_success(self):
+        self.assertTrue(main.response_ok({'phase': 'authenticated', 'msg': '登录成功'}))
+        self.assertTrue(main.response_ok({'ret': 1, 'msg': '登录成功'}))
+        self.assertFalse(main.response_ok({'phase': 'password', 'result': 'captcha_failed'}))
 
     def test_renewed_cookie_is_returned_after_successful_checkin(self):
         session = make_session()
@@ -486,6 +536,60 @@ class SummaryTests(unittest.TestCase):
         self.assertIn('1 MB', content)
         self.assertIn('2 GB / 10 GB', content)
 
+
+class GeetestSolverTests(unittest.TestCase):
+
+    SECCODE = {
+        'lot_number': 'lot', 'captcha_output': 'out',
+        'pass_token': 'pass', 'gen_time': '1',
+    }
+
+    def make_client(self, kinds, fail_words=0):
+        seccode = dict(self.SECCODE)
+
+        class FakeGeetest:
+            def __init__(self, **kwargs):
+                self.kinds = list(kinds)
+                self.fail_words = fail_words
+                self.words = 0
+
+            async def load(self):
+                kind = self.kinds.pop(0) if self.kinds else 'icon'
+                return {'captcha_type': kind}
+
+            async def verify(self, data):
+                if data['captcha_type'] != 'word':
+                    raise AssertionError('unsupported type should not be verified')
+                self.words += 1
+                if self.words <= self.fail_words:
+                    return {'status': 'success', 'data': {'result': 'fail'}}
+                return {'status': 'success', 'data': {'result': 'success', 'seccode': seccode}}
+
+        return types.SimpleNamespace(Geetest=FakeGeetest)
+
+    def test_unsupported_types_are_reloaded_until_word(self):
+        module = self.make_client(['icon', 'nine', 'word'])
+        with patch.dict(sys.modules, {'wulu_geetest_bypass': module}), \
+                patch.object(main, 'CAPTCHA_RELOAD_DELAY', 0):
+            solved = main.solve_geetest('0123456789abcdef0123456789abcdef')
+        self.assertEqual(solved['pass_token'], 'pass')
+
+    def test_word_failure_is_retried_with_a_new_challenge(self):
+        module = self.make_client(['word', 'word'], fail_words=1)
+        with patch.dict(sys.modules, {'wulu_geetest_bypass': module}), \
+                patch.object(main, 'CAPTCHA_RELOAD_DELAY', 0):
+            solved = main.solve_geetest('0123456789abcdef0123456789abcdef')
+        self.assertEqual(solved['gen_time'], '1')
+
+    def test_only_unsupported_types_fails_with_type_list(self):
+        module = self.make_client(['icon', 'nine'])
+        with patch.dict(sys.modules, {'wulu_geetest_bypass': module}), \
+                patch.object(main, 'CAPTCHA_RELOAD_DELAY', 0), \
+                patch.object(main, 'MAX_CAPTCHA_LOADS', 3):
+            with self.assertRaises(main.LoginError) as raised:
+                main.solve_geetest('0123456789abcdef0123456789abcdef')
+        self.assertIn('icon', str(raised.exception))
+        self.assertIn('nine', str(raised.exception))
 
 class NotificationTests(unittest.TestCase):
     def test_no_push_when_key_missing(self):

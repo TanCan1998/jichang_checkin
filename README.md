@@ -11,13 +11,13 @@
 | 名称 | 必需 | 说明 |
 | --- | --- | --- |
 | `URL` | 是 | 站点地址，例如 `https://example.com`。填写站点根地址，不要在末尾加 `/`。 |
-| `COOKIE` | 二选一 | 已登录账号的完整请求头 Cookie，每个账号一行。续期成功后会被自动覆盖为最新 Cookie。 |
+| `COOKIE` | 二选一 | 已登录账号的完整请求头 Cookie，每个账号一行。行数可以少于账号数，缺失的账号直接用 `EMAIL` / `PASSWORD` 登录。续期成功后会被自动覆盖为最新 Cookie。 |
 | `EMAIL` | 二选一 | 账号（邮箱或用户名，按站点登录表单要求），每个账号一行。用于 Cookie 失效后自动登录续期。 |
 | `PASSWORD` | 二选一 | 账号密码，每个账号一行，顺序与 `EMAIL` 一致。 |
 | `GH_PAT` | 否 | 用于把续期后的 Cookie 写回 `COOKIE` 的 Fine-grained PAT，需要本仓库的 **Secrets: Read and write** 权限。未配置时续期只在本次运行生效。 |
 | `SCKEY` | 否 | Server 酱 SendKey。未设置时不发送通知。 |
 
-`COOKIE` 与 `EMAIL` / `PASSWORD` 至少填写一组：只填 Cookie 时可以签到，但 Cookie 过期后需要手动更新；同时填写时账号数量必须一致且顺序相同，程序会按行号把 Cookie 与账号配对。
+`COOKIE` 与 `EMAIL` / `PASSWORD` 至少填写一组：只填 Cookie 时可以签到，但 Cookie 过期后需要手动更新；同时填写时按行号把 Cookie 与账号配对，`COOKIE` 行数不能多于账号数，缺少 Cookie 的账号会自动登录。
 
 在浏览器中登录站点后，可从开发者工具的 Network 请求头中复制 Cookie。不要把 Cookie、邮箱或密码写入代码、提交记录或公开日志。工作流只读取上述 secrets。
 
@@ -25,10 +25,10 @@
 
 1. 先用 `COOKIE` 中的 Cookie 请求 `/user/checkin`。
 2. 站点返回 401/403、跳转到 `/auth/login`、返回非 JSON 页面，或提示“未登录 / 请先登录 / 登录已过期”时，判定 Cookie 已失效。
-3. 用配对的 `EMAIL` / `PASSWORD` 走站点登录流程（`/auth/login`），拿到新 Cookie 后用同一个会话直接签到。
+3. 用配对的 `EMAIL` / `PASSWORD` 走站点登录流程（`/auth/login`），自动完成 GeeTest 点选验证，拿到新 Cookie 后用同一个会话直接签到。
 4. 若配置了 `GH_PAT`，用 `gh secret set COOKIE` 把新 Cookie 写回 Secret，下一次运行就能直接用上新 Cookie；写回失败只记录提示，不影响本次签到结果。
 
-站点登录流程若启用了人机验证码（GeeTest），需要运行环境自带求解依赖；缺失时程序会明确提示改用有效 Cookie，不会静默失败。
+登录页启用 GeeTest v4 时，程序使用 `wulu-geetest-bypass` 自动识别 `word`（文字点选）与 `ai`（无感）题型；遇到暂不支持的 `icon` / `nine` 会重新换题，连续多次只下发不支持题型时才失败并提示改用有效 Cookie。
 
 ### 创建 `GH_PAT`
 

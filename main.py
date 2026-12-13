@@ -1,3 +1,4 @@
+import asyncio
 import os
 import re
 import subprocess
@@ -13,7 +14,9 @@ TRAFFIC_UNITS = {'B': 1, 'KB': 1024, 'MB': 1024 ** 2, 'GB': 1024 ** 3, 'TB': 102
 DEFAULT_CAPTCHA_ID = 'cc96d05ba8b60f9112f76e18526fcb73'
 CAPTCHA_FIELDS = ('lot_number', 'captcha_output', 'pass_token', 'gen_time')
 CAPTCHA_KEYWORDS = ('验证码', 'captcha', 'geetest', '验证失败', '验证结果', '人机')
-MAX_CAPTCHA_RETRIES = 3
+MAX_CAPTCHA_ATTEMPTS = 3
+MAX_CAPTCHA_LOADS = 20
+CAPTCHA_RELOAD_DELAY = 0.4
 COOKIE_EXPIRED_STATUS = (401, 403)
 LOGIN_FAILURE_KEYWORDS = (
     '未登录', '请先登录', '请登录', '登录已过期', '登录失效', '登录状态', '重新登录',
@@ -71,7 +74,7 @@ def load_config():
         raise ValueError('请在 Secrets.URL 中填写有效的网站地址')
 
     cookies = secret_lines('COOKIE')
-    if any('=' not in line for line in cookies):
+    if any('=' not in line for line in cookies if line):
         raise ValueError('请在 Secrets.COOKIE 中填写请求头 Cookie，每个账号一行')
 
     emails = secret_lines('EMAIL')
@@ -83,8 +86,8 @@ def load_config():
     if any(not password for password in passwords):
         raise ValueError('Secrets.PASSWORD 中不能有空行')
 
-    if cookies and emails and len(cookies) != len(emails):
-        raise ValueError('Secrets.COOKIE 与 EMAIL / PASSWORD 的账号数量必须一致，并按相同顺序排列')
+    if cookies and emails and len(cookies) > len(emails):
+        raise ValueError('Secrets.COOKIE 的账号数量不能多于 EMAIL / PASSWORD，请按相同顺序排列')
     if not cookies and not emails:
         raise ValueError(
             '请至少填写 Secrets.COOKIE（Cookie 登录）或 Secrets.EMAIL + PASSWORD（账号密码自动续期）'
@@ -92,8 +95,9 @@ def load_config():
 
     accounts = []
     for index in range(max(len(cookies), len(emails))):
+        cookie = cookies[index] if index < len(cookies) else None
         accounts.append({
-            'cookie': cookies[index] if index < len(cookies) else None,
+            'cookie': cookie or None,
             'email': emails[index] if index < len(emails) else None,
             'password': passwords[index] if index < len(passwords) else None,
         })
@@ -105,6 +109,8 @@ def already_checked_in(message):
 
 
 def response_ok(result):
+    if str(result.get('phase', '')).lower() == 'authenticated':
+        return True
     return str(result.get('ret', '')).lower() in ('1', 'true')
 
 
@@ -386,34 +392,77 @@ def decode_login_html(html):
 
 
 def captcha_required(result):
+    if str(result.get('result', '')).lower() in ('captcha_failed', 'captcha_required'):
+        return True
     message = str(result.get('msg', '')).lower()
     return any(word in message for word in CAPTCHA_KEYWORDS)
 
 
+def solve_geetest(captcha_id):
+    """用 wulu-geetest-bypass 求 GeeTest v4；只提交 word/ai 题型，其余换题重试。"""
+    try:
+        from wulu_geetest_bypass import Geetest
+    except ImportError:
+        raise LoginError(
+            '站点登录需要人机验证码，但缺少 wulu-geetest-bypass 依赖，'
+            '请先执行 pip install -r requirements.txt'
+        )
+    try:
+        return asyncio.run(_solve_geetest(captcha_id, Geetest))
+    except LoginError:
+        raise
+    except Exception as exc:
+        raise LoginError(f'GeeTest 验证码求解失败：{type(exc).__name__}')
+
+
+async def _solve_geetest(captcha_id, client_cls):
+    client = client_cls(captcha_id=captcha_id, risk_type='ai', lang='zh')
+    seen = set()
+    word_attempts = 0
+    for _ in range(MAX_CAPTCHA_LOADS):
+        try:
+            data = await client.load()
+        except Exception as exc:
+            if type(exc).__name__ == 'RateLimitError':
+                raise LoginError('GeeTest 请求被限流，请稍后重试或改用有效 Cookie')
+            print(f'GeeTest 换题失败：{type(exc).__name__}')
+            time.sleep(CAPTCHA_RELOAD_DELAY)
+            continue
+        kind = str(data.get('captcha_type') or 'unknown')
+        seen.add(kind)
+        if kind not in ('word', 'ai'):
+            time.sleep(CAPTCHA_RELOAD_DELAY)
+            continue
+        if kind == 'word':
+            word_attempts += 1
+        try:
+            response = await client.verify(data)
+        except Exception as exc:
+            print(f'GeeTest {kind} 校验异常：{type(exc).__name__}')
+            continue
+        payload = response.get('data') or {}
+        seccode = payload.get('seccode') or {}
+        if payload.get('result') == 'success' and all(
+            seccode.get(key) for key in CAPTCHA_FIELDS
+        ):
+            return seccode
+        print(f'GeeTest {kind} 未通过（word 第 {word_attempts}/{MAX_CAPTCHA_ATTEMPTS} 次）')
+        if word_attempts >= MAX_CAPTCHA_ATTEMPTS:
+            break
+        time.sleep(CAPTCHA_RELOAD_DELAY)
+    kinds = '、'.join(sorted(seen)) or '未知'
+    raise LoginError(f'GeeTest 验证码求解失败（遇到题型：{kinds}），请改用有效 Cookie')
+
+
 def solve_captcha(html):
-    """站点开启 GeeTest 时求解验证码；缺少求解依赖时给出明确提示。"""
+    """站点开启 GeeTest 时求解验证码，返回登录表单需要的 captcha_result 字段。"""
     match = re.search(
         r'''(?:captchaId|captcha_id)\s*['"]?\s*[:=]\s*['"]([a-f0-9]{32})['"]''',
         html,
     )
     captcha_id = match.group(1) if match else DEFAULT_CAPTCHA_ID
-    try:
-        from geeked import Geeked
-    except ImportError:
-        raise LoginError('站点登录需要人机验证码，但运行环境没有验证码求解依赖（geeked），请改用有效 Cookie')
-    for attempt in range(1, MAX_CAPTCHA_RETRIES + 1):
-        try:
-            result = Geeked(captcha_id, 'ai', timeout=TIMEOUT).solve()
-            missing = [key for key in CAPTCHA_FIELDS if not result.get(key)]
-            if missing:
-                raise ValueError('验证码返回字段不完整')
-            return {f'captcha_result[{key}]': result[key] for key in CAPTCHA_FIELDS}
-        except Exception as exc:
-            # 上游异常可能包含验证码令牌，只输出异常类型。
-            print(f'验证码求解失败（第 {attempt}/{MAX_CAPTCHA_RETRIES} 次）：{type(exc).__name__}')
-            if attempt < MAX_CAPTCHA_RETRIES:
-                time.sleep(2)
-    raise LoginError('验证码求解重试全部失败，请改用有效 Cookie')
+    seccode = solve_geetest(captcha_id)
+    return {f'captcha_result[{key}]': seccode[key] for key in CAPTCHA_FIELDS}
 
 
 def submit_login(session, url, data):
@@ -429,7 +478,7 @@ def submit_login(session, url, data):
 
 
 def login_error_message(result, email, password):
-    message = str(result.get('msg') or '无错误说明')
+    message = str(result.get('msg') or result.get('result') or '无错误说明')
     for value in (email, password):
         if value:
             message = message.replace(value, '[已隐藏]')
@@ -440,12 +489,18 @@ def login_with_credentials(url, email, password):
     """用账号密码登录，返回已登录的会话；失败抛异常。"""
     session = create_cookie_session()
     try:
-        session.headers.update({'origin': url, 'referer': f'{url}/auth/login'})
+        session.headers.update({
+            'origin': url,
+            'referer': f'{url}/auth/login',
+            'x-requested-with': 'XMLHttpRequest',
+            'accept': 'application/json, text/javascript, */*; q=0.01',
+        })
         page = session.get(f'{url}/auth/login', timeout=TIMEOUT)
         page.raise_for_status()
+        page_loaded_at = str(int(time.time() * 1000))
         html = decode_login_html(page.text)
         form = LoginFormParser(html)
-        data = dict(form.fields)
+        data = {key: value for key, value in form.fields.items() if value}
         data.update({'email': email, 'passwd': password})
         if form.csrf:
             session.headers['X-CSRF-TOKEN'] = form.csrf
@@ -453,11 +508,15 @@ def login_with_credentials(url, email, password):
             data.update({
                 'host': urlsplit(url).netloc,
                 'phase': 'password',
-                'pageLoadedAt': str(int(time.time() * 1000)),
-                'remember_me': 'week',
+                'pageLoadedAt': page_loaded_at,
+                'remember_me': 'on',
             })
+        captcha_solved = False
+        if re.search(r'initGeetest4|captchaId|captcha_id', html):
+            data.update(solve_captcha(html))
+            captcha_solved = True
         result = submit_login(session, url, data)
-        if not response_ok(result) and captcha_required(result):
+        if not response_ok(result) and captcha_required(result) and not captcha_solved:
             data.update(solve_captcha(html))
             result = submit_login(session, url, data)
         if not response_ok(result):
