@@ -348,7 +348,7 @@ class FlowTests(unittest.TestCase):
                 patch.object(main, 'persist_renewed_cookies') as persist:
             self.assertEqual(main.main(), 1)
         self.assertEqual(sign.call_count, 2)
-        persist.assert_called_once_with(accounts, {})
+        persist.assert_not_called()
 
     def test_renewed_cookies_are_persisted(self):
         accounts = [{'cookie': 'uid=1; key=a', 'email': 'a@example.com', 'password': 'p1'}]

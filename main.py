@@ -618,8 +618,9 @@ def main():
         if renewed_cookie:
             renewed[order] = renewed_cookie
     successes = report_summary(results)
-    persist_renewed_cookies(accounts, renewed)
-    return 0 if successes == len(results) else 1
+    if successes != len(results):
+        return 1
+    return 0 if persist_renewed_cookies(accounts, renewed) else 1
 
 
 if __name__ == '__main__':
