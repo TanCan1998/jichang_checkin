@@ -1,5 +1,7 @@
 # 通用机场签到
 
+[![Scheduled check-in](https://github.com/TanCan1998/jichang_checkin/actions/workflows/main.yml/badge.svg?branch=main)](https://github.com/TanCan1998/jichang_checkin/actions/workflows/main.yml)
+
 通过 GitHub Actions 定时为兼容 SSPANEL 的站点签到。请先确认目标站点允许自动签到，并妥善保管 Cookie。
 
 ## 配置
