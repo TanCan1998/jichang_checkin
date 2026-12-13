@@ -68,7 +68,7 @@ class ConfigTests(unittest.TestCase):
             {'URL': 'https://example.com', 'COOKIE': 'invalid'},
             {'URL': 'https://example.com', 'EMAIL': 'a@example.com'},
             {'URL': 'https://example.com', 'EMAIL': 'a@example.com\nb@example.com', 'PASSWORD': 'p1'},
-            {'URL': 'https://example.com', 'EMAIL': 'not-an-email', 'PASSWORD': 'p1'},
+            {'URL': 'https://example.com', 'EMAIL': 'a@example.com\n\nb@example.com', 'PASSWORD': 'p1\np2'},
             {
                 'URL': 'https://example.com',
                 'COOKIE': 'uid=1',

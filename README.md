@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | `URL` | 是 | 站点地址，例如 `https://example.com`。填写站点根地址，不要在末尾加 `/`。 |
 | `COOKIE` | 二选一 | 已登录账号的完整请求头 Cookie，每个账号一行。续期成功后会被自动覆盖为最新 Cookie。 |
-| `EMAIL` | 二选一 | 账号邮箱，每个账号一行。用于 Cookie 失效后自动登录续期。 |
+| `EMAIL` | 二选一 | 账号（邮箱或用户名，按站点登录表单要求），每个账号一行。用于 Cookie 失效后自动登录续期。 |
 | `PASSWORD` | 二选一 | 账号密码，每个账号一行，顺序与 `EMAIL` 一致。 |
 | `GH_PAT` | 否 | 用于把续期后的 Cookie 写回 `COOKIE` 的 Fine-grained PAT，需要本仓库的 **Secrets: Read and write** 权限。未配置时续期只在本次运行生效。 |
 | `SCKEY` | 否 | Server 酱 SendKey。未设置时不发送通知。 |

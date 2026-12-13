@@ -78,8 +78,8 @@ def load_config():
     passwords = secret_lines('PASSWORD')
     if len(emails) != len(passwords):
         raise ValueError('请在 Secrets.EMAIL 和 PASSWORD 中按账号顺序成对填写，每个账号一行')
-    if any('@' not in email for email in emails):
-        raise ValueError('请在 Secrets.EMAIL 中填写账号邮箱，每个账号一行')
+    if any(not email for email in emails):
+        raise ValueError('Secrets.EMAIL 中不能有空行')
     if any(not password for password in passwords):
         raise ValueError('Secrets.PASSWORD 中不能有空行')
 
