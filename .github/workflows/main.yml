@@ -47,6 +47,7 @@ jobs:
           COOKIE: ${{ secrets.COOKIE }}
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
+          EMAIL_CODE: ${{ secrets.EMAIL_CODE }}
           GH_PAT: ${{ secrets.GH_PAT }}
         run: python main.py
       - name: Report skipped sign-in

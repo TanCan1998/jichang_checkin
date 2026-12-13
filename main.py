@@ -487,7 +487,14 @@ def login_error_message(result, email, password):
     return ' '.join(message.split())[:200]
 
 
-def login_with_credentials(url, email, password):
+def provided_email_code(order):
+    """One-off codes for manual runs: Secrets.EMAIL_CODE = code1,code2."""
+    raw = os.environ.get('EMAIL_CODE', '').replace('\n', ',')
+    codes = [code.strip() for code in raw.split(',') if code.strip()]
+    return codes[order - 1] if 0 <= order - 1 < len(codes) else None
+
+
+def login_with_credentials(url, email, password, email_code=None):
     """用账号密码登录，返回已登录的会话；失败抛异常。"""
     session = create_cookie_session()
     try:
@@ -523,10 +530,19 @@ def login_with_credentials(url, email, password):
             result = submit_login(session, url, data)
         if not response_ok(result):
             if result.get('phase') == 'email_code':
-                raise LoginError(
-                    '站点要求邮箱验证码（已发送到账号邮箱），当前未配置自动读取；'
-                    '请改用有效 Cookie，或为该账号配置邮箱 IMAP 授权码'
-                )
+                if not email_code:
+                    raise LoginError(
+                        '站点要求邮箱验证码（已发送到账号邮箱），当前未配置自动读取；'
+                        '请改用有效 Cookie，或为该账号配置邮箱 IMAP 授权码'
+                    )
+                result = submit_login(session, url, {
+                    'host': urlsplit(url).netloc,
+                    'phase': 'email_code',
+                    'email_code': email_code,
+                })
+                if not response_ok(result):
+                    raise LoginError(login_error_message(result, email, password))
+                return session
             if result.get('phase') == 'totp':
                 raise LoginError('站点要求两步验证码，无法自动登录；请改用有效 Cookie')
             raise LoginError(login_error_message(result, email, password))
@@ -536,11 +552,11 @@ def login_with_credentials(url, email, password):
         raise
 
 
-def sign_with_credentials(url, email, password, order=1):
+def sign_with_credentials(url, email, password, order=1, email_code=None):
     """用账号密码登录后签到，返回 (success, content, stats, renewed_cookie)。"""
     empty = extract_checkin_stats({}, '')
     try:
-        session = login_with_credentials(url, email, password)
+        session = login_with_credentials(url, email, password, email_code)
     except LoginError as exc:
         return False, f'账号密码登录失败：{exc}', empty, None
     except Exception as exc:
@@ -589,7 +605,7 @@ def sign(order, url, account):
     else:
         print(f'账号 {order}：未提供 Cookie，直接用账号密码登录续期')
     success, content, stats, renewed_cookie = sign_with_credentials(
-        url, account['email'], account['password'], order,
+        url, account['email'], account['password'], order, provided_email_code(order),
     )
     return report_account(order, success, content, stats, renewed_cookie)
 

@@ -174,7 +174,7 @@ class CredentialRenewalTests(unittest.TestCase):
             })
         self.assertTrue(success)
         self.assertEqual(renewed, 'uid=2; key=b')
-        renew.assert_called_once_with('https://example.com', 'a@example.com', 'p1', 1)
+        renew.assert_called_once_with('https://example.com', 'a@example.com', 'p1', 1, None)
 
     def test_valid_cookie_skips_credentials(self):
         with patch.object(main, 'sign_with_cookie', return_value=(True, '签到成功', empty_stats(), False)), \
