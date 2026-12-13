@@ -1,6 +1,9 @@
 name: Captcha solver probe
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+  push:
+    paths: ['scripts/probe_captcha.py', '.github/workflows/captcha-probe.yml']
 
 permissions:
   contents: read
