@@ -48,6 +48,10 @@ jobs:
           EMAIL: ${{ secrets.EMAIL }}
           PASSWORD: ${{ secrets.PASSWORD }}
           EMAIL_CODE: ${{ secrets.EMAIL_CODE }}
+          IMAP_USER: ${{ secrets.IMAP_USER }}
+          IMAP_PASSWORD: ${{ secrets.IMAP_PASSWORD }}
+          IMAP_HOST: ${{ secrets.IMAP_HOST }}
+          IMAP_PORT: ${{ secrets.IMAP_PORT }}
           GH_PAT: ${{ secrets.GH_PAT }}
         run: python main.py
       - name: Report skipped sign-in

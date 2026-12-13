@@ -14,6 +14,10 @@
 | `COOKIE` | 二选一 | 已登录账号的完整请求头 Cookie，每个账号一行。行数可以少于账号数，缺失的账号直接用 `EMAIL` / `PASSWORD` 登录。续期成功后会被自动覆盖为最新 Cookie。 |
 | `EMAIL` | 二选一 | 账号（邮箱或用户名，按站点登录表单要求），每个账号一行。用于 Cookie 失效后自动登录续期。 |
 | `PASSWORD` | 二选一 | 账号密码，每个账号一行，顺序与 `EMAIL` 一致。 |
+| `IMAP_PASSWORD` | 否 | 邮箱授权码，每个账号一行，顺序与 `EMAIL` 一致；站点要求邮箱验证码时用于自动读码。Gmail 需使用应用专用密码。 |
+| `IMAP_USER` | 否 | 邮箱地址，每个账号一行；默认使用 `EMAIL`。 |
+| `IMAP_HOST` | 否 | IMAP 服务器；默认按邮箱域名推断（gmail.com → imap.gmail.com）。 |
+| `IMAP_PORT` | 否 | IMAP 端口，默认 `993`。 |
 | `GH_PAT` | 否 | 用于把续期后的 Cookie 写回 `COOKIE` 的 Fine-grained PAT，需要本仓库的 **Secrets: Read and write** 权限。未配置时续期只在本次运行生效。 |
 | `SCKEY` | 否 | Server 酱 SendKey。未设置时不发送通知。 |
 
@@ -29,6 +33,8 @@
 4. 若配置了 `GH_PAT`，用 `gh secret set COOKIE` 把新 Cookie 写回 Secret，下一次运行就能直接用上新 Cookie；写回失败只记录提示，不影响本次签到结果。
 
 登录页启用 GeeTest v4 时，程序使用 `wulu-geetest-bypass` 自动识别 `word`（文字点选）与 `ai`（无感）题型；遇到暂不支持的 `icon` / `nine` 会重新换题，连续多次只下发不支持题型时才失败并提示改用有效 Cookie。
+
+若站点在密码登录后要求邮箱 8 位验证码（`phase=email_code`），配置 `IMAP_PASSWORD` 后程序会在提交密码前记录邮箱 UID，登录后轮询新邮件并自动提交验证码。Gmail 需先开启两步验证，再在 **Google 账号 → 安全性 → 应用专用密码** 生成 16 位密码，填入 `IMAP_PASSWORD`（每个账号一行）。未配置 IMAP 时，该步骤会明确提示改用有效 Cookie。
 
 ### 创建 `GH_PAT`
 

@@ -32,13 +32,25 @@ DEFAULT_INTERVAL = 3
 
 
 def enabled():
-    return bool(os.environ.get('IMAP_PASSWORD', '').strip())
+    return bool(_secret_lines('IMAP_PASSWORD'))
 
 
-def settings(account_email):
-    user = os.environ.get('IMAP_USER', '').strip() or account_email
-    password = os.environ.get('IMAP_PASSWORD', '').strip()
-    if not password:
+def _secret_lines(name):
+    lines = os.environ.get(name, '').splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return [line.strip() for line in lines]
+
+
+def settings(account_email, order=1):
+    users = _secret_lines('IMAP_USER')
+    passwords = _secret_lines('IMAP_PASSWORD')
+    if not passwords:
+        return None
+    index = order - 1
+    user = users[index] if index < len(users) else account_email
+    password = passwords[index] if index < len(passwords) else passwords[0]
+    if not user or not password:
         return None
     domain = user.rsplit('@', 1)[-1].lower()
     host = os.environ.get('IMAP_HOST', '').strip() or DEFAULT_HOSTS.get(domain)
@@ -104,14 +116,19 @@ class Mailbox:
         timeout = timeout or int(os.environ.get('IMAP_CODE_TIMEOUT', '') or DEFAULT_TIMEOUT)
         interval = interval or int(os.environ.get('IMAP_CODE_INTERVAL', '') or DEFAULT_INTERVAL)
         deadline = time.time() + timeout
+        started = time.time()
         while time.time() < deadline:
             code = self._new_code()
             if code:
                 return code
+            if time.time() - started > 30:
+                code = self._new_code(allow_any=True)
+                if code:
+                    return code
             time.sleep(interval)
         return None
 
-    def _new_code(self):
+    def _new_code(self, allow_any=False):
         status, data = self.client.uid('search', None, f'UID {self.after_uid + 1}:*')
         if status != 'OK':
             return None
@@ -134,7 +151,7 @@ class Mailbox:
                 sender = _decode_header(message.get('From'))
                 body = message_text(message)
                 haystack = f'{subject}\n{sender}\n{body}'.lower()
-                if self.site_hint and self.site_hint not in haystack:
+                if self.site_hint and self.site_hint not in haystack and not allow_any:
                     continue
                 code = extract_code(f'{subject}\n{body}')
                 if code:
@@ -154,9 +171,9 @@ def _latest_uid(client):
     return max(uids) if uids else 0
 
 
-def prepare(account_email, site_hint=''):
+def prepare(account_email, site_hint='', order=1):
     """Connect and record the newest UID before the login request is sent."""
-    values = settings(account_email)
+    values = settings(account_email, order)
     if values is None:
         return None
     user, password, host, port = values

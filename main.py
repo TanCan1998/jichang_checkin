@@ -10,6 +10,8 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 
+import imap_code
+
 TIMEOUT = 30
 TRAFFIC_UNITS = {'B': 1, 'KB': 1024, 'MB': 1024 ** 2, 'GB': 1024 ** 3, 'TB': 1024 ** 4}
 DEFAULT_CAPTCHA_ID = 'cc96d05ba8b60f9112f76e18526fcb73'
@@ -494,9 +496,10 @@ def provided_email_code(order):
     return codes[order - 1] if 0 <= order - 1 < len(codes) else None
 
 
-def login_with_credentials(url, email, password, email_code=None):
+def login_with_credentials(url, email, password, email_code=None, order=1):
     """用账号密码登录，返回已登录的会话；失败抛异常。"""
     session = create_cookie_session()
+    mailbox = None
     try:
         session.headers.update({
             'origin': url,
@@ -506,6 +509,11 @@ def login_with_credentials(url, email, password, email_code=None):
         })
         page = session.get(f'{url}/auth/login', timeout=TIMEOUT)
         page.raise_for_status()
+        if not email_code:
+            try:
+                mailbox = imap_code.prepare(email, urlsplit(url).hostname, order)
+            except Exception as exc:
+                print(f'邮箱 IMAP 连接失败：{type(exc).__name__}')
         page_loaded_at = str(int(time.time() * 1000))
         html = decode_login_html(page.text)
         form = LoginFormParser(html)
@@ -525,15 +533,23 @@ def login_with_credentials(url, email, password, email_code=None):
             data.update(solve_captcha(html))
             captcha_solved = True
         result = submit_login(session, url, data)
-        if not response_ok(result) and captcha_required(result) and not captcha_solved:
+        if (
+            not response_ok(result)
+            and captcha_required(result)
+            and not captcha_solved
+            and result.get('phase') not in ('email_code', 'totp')
+        ):
             data.update(solve_captcha(html))
             result = submit_login(session, url, data)
         if not response_ok(result):
             if result.get('phase') == 'email_code':
+                if not email_code and mailbox is not None:
+                    print('等待邮箱验证码…')
+                    email_code = mailbox.wait_for_code()
                 if not email_code:
                     raise LoginError(
-                        '站点要求邮箱验证码（已发送到账号邮箱），当前未配置自动读取；'
-                        '请改用有效 Cookie，或为该账号配置邮箱 IMAP 授权码'
+                        '站点要求邮箱验证码（已发送到账号邮箱），但未能自动读取；'
+                        '请配置 Secrets.IMAP_PASSWORD，或改用有效 Cookie'
                     )
                 result = submit_login(session, url, {
                     'host': urlsplit(url).netloc,
@@ -550,13 +566,16 @@ def login_with_credentials(url, email, password, email_code=None):
     except BaseException:
         session.close()
         raise
+    finally:
+        if mailbox is not None:
+            mailbox.close()
 
 
 def sign_with_credentials(url, email, password, order=1, email_code=None):
     """用账号密码登录后签到，返回 (success, content, stats, renewed_cookie)。"""
     empty = extract_checkin_stats({}, '')
     try:
-        session = login_with_credentials(url, email, password, email_code)
+        session = login_with_credentials(url, email, password, email_code, order)
     except LoginError as exc:
         return False, f'账号密码登录失败：{exc}', empty, None
     except Exception as exc:

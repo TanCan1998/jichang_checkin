@@ -7,6 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import requests
 import main
+import imap_code
 
 
 def make_response(json_data=None, text='', status_code=200, url='https://example.com/user/checkin'):
@@ -613,6 +614,57 @@ class GeetestSolverTests(unittest.TestCase):
                 main.solve_geetest('0123456789abcdef0123456789abcdef')
         self.assertIn('icon', str(raised.exception))
         self.assertIn('nine', str(raised.exception))
+
+class ImapCodeTests(unittest.TestCase):
+
+    def test_extract_code_prefers_context(self):
+        self.assertEqual(
+            imap_code.extract_code('您的验证码是 12345678，10 分钟内有效'),
+            '12345678',
+        )
+
+    def test_extract_code_ignores_unrelated_long_numbers(self):
+        self.assertIsNone(imap_code.extract_code('订单号 123456789012'))
+
+    def test_settings_are_selected_per_account(self):
+        first = 'one' + '@' + 'gmail.com'
+        second = 'two' + '@' + 'gmail.com'
+        env = {
+            'IMAP_PASSWORD': 'app-one\napp-two',
+            'IMAP_USER': first + '\n' + second,
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(
+                imap_code.settings('fallback@example.com', 1),
+                (first, 'app-one', 'imap.gmail.com', 993),
+            )
+            self.assertEqual(
+                imap_code.settings('fallback@example.com', 2),
+                (second, 'app-two', 'imap.gmail.com', 993),
+            )
+
+    def test_email_code_is_read_from_mailbox(self):
+        session = make_session()
+        session.get.return_value = make_response(text='<form></form>')
+        session.post.side_effect = [
+            make_response({'phase': 'email_code', 'msg': '请查收验证码'}),
+            make_response({'phase': 'authenticated', 'msg': '登录成功'}),
+        ]
+        mailbox = MagicMock()
+        mailbox.wait_for_code.return_value = '87654321'
+        with patch.object(main, 'create_cookie_session', return_value=session), \
+                patch.object(main.imap_code, 'prepare', return_value=mailbox), \
+                patch.object(main, 'solve_captcha') as solver:
+            self.assertIs(
+                main.login_with_credentials(
+                    'https://example.com', 'a@example.com', 'p1', order=1,
+                ),
+                session,
+            )
+        solver.assert_not_called()
+        submitted = session.post.call_args.kwargs['data']
+        self.assertEqual(submitted['email_code'], '87654321')
+        mailbox.close.assert_called_once()
 
 class NotificationTests(unittest.TestCase):
     def test_no_push_when_key_missing(self):
