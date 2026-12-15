@@ -1,0 +1,40 @@
+name: Captcha solver probe
+
+on:
+  workflow_dispatch:
+  push:
+    paths: ['scripts/probe_captcha.py', '.github/workflows/captcha-probe.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          cache: pip
+      - name: Install solver dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install \
+            'wulu-geetest-bypass==0.5.4' \
+            'wulu-geetest-bypass-word==0.1.1' \
+            'wulu-geetest-bypass-nine==0.1.1' \
+            'onnxruntime==1.32.0' \
+            'opencv-python-headless==5.1.0.95'
+          python -m pip check
+      - name: Prefetch models
+        run: gt-pull download word
+      - name: Probe live captcha
+        env:
+          PYTHONUNBUFFERED: '1'
+        run: python scripts/probe_captcha.py
