@@ -1,8 +1,8 @@
 name: Common airport Checkin
 
 on:
-  schedule:
-    - cron: '10 16 * * *' # 每天北京时间 00:10
+  # schedule:
+    # - cron: '10 16 * * *' # 每天北京时间 00:10
   workflow_dispatch:
   push:
     paths: ['.github/workflows/main.yml', 'main.py', 'requirements.txt', 'tests/**']
